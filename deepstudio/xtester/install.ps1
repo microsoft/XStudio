@@ -35,6 +35,14 @@ param(
 
   [string]$ExtraIndexUrl = "https://pypi.org/simple",
 
+  [string]$XPhonePath = (Join-Path $env:LOCALAPPDATA "XTester\xphone"),
+
+  [string]$XPhoneVersion,
+
+  [string]$NpmFeedUrl = "https://pkgs.dev.azure.com/microsoft/OS/_packaging/DeepStudio/npm/registry/",
+
+  [switch]$SkipXPhone,
+
   [switch]$Force,
 
   [switch]$SkipClientInstall,
@@ -44,7 +52,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$Script:InstallerVersion = "1.13.6"
+$Script:InstallerVersion = "1.13.9"
 $Script:RuntimeMutationStarted = $false
 
 if ($Help) {
@@ -57,6 +65,10 @@ Parameters:
   -Client <name[]>               copilot, claude-desktop, claude-code, vscode, or all
   -VenvPath <path>               Managed MCP virtual environment
   -LocalPath <path>              Package root for -Source local
+  -XPhonePath <path>             Managed XPhone npm component directory
+  -XPhoneVersion <version>       Optional @deepstudio/xphone version
+  -NpmFeedUrl <url>              Private npm registry URL for XPhone
+  -SkipXPhone                    Skip installing the @deepstudio/xphone component
   -Force                         Recreate the managed environment
   -SkipClientInstall             Do not install missing client CLIs
   -Help                          Show this help without changing local state
@@ -1319,6 +1331,136 @@ function Install-OptionalXTesterSkill([string]$VenvPython) {
   }
 }
 
+function Get-InstalledXPhoneVersion([string]$InstallDir) {
+  $pkgFile = Join-Path $InstallDir "node_modules\@deepstudio\xphone\package.json"
+  if (-not (Test-Path -LiteralPath $pkgFile -PathType Leaf)) { return $null }
+  try {
+    $parsed = Get-Content -Raw -LiteralPath $pkgFile | ConvertFrom-Json
+    if ($parsed.version) { return ([string]$parsed.version).Trim() }
+  } catch { }
+  return $null
+}
+
+function Get-LatestXPhoneVersionFromFeed([string]$NpmPath, [string]$RegistryUrl, [string]$UserConfigPath, [string]$PackageName) {
+  $viewArgs = @("view", $PackageName, "version", "--registry", $RegistryUrl)
+  if ($UserConfigPath -and (Test-Path -LiteralPath $UserConfigPath -PathType Leaf)) {
+    $viewArgs += @("--userconfig", $UserConfigPath)
+  }
+  $raw = & {
+    $ErrorActionPreference = "Continue"
+    & $NpmPath @viewArgs 2>$null
+  }
+  if ($LASTEXITCODE -ne 0) { return $null }
+  $text = ($raw | Out-String).Trim()
+  if ($text -match '^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$') { return $text }
+  return $null
+}
+
+function Install-XPhoneComponent([string]$VenvPython) {
+  if ($SkipXPhone) {
+    Info "Skipping XPhone component install (-SkipXPhone)."
+    return
+  }
+
+  $pkgName = "@deepstudio/xphone"
+  $azureArtifactsResource = "499b84ac-1321-427f-aa17-267ca6975798"
+  $node = Get-Command "node" -ErrorAction SilentlyContinue
+  $npm = Get-Command "npm" -ErrorAction SilentlyContinue
+  if (-not $node -or -not $npm) {
+    Warn "Node.js 20+ / npm was not found on PATH; skipping $pkgName install. Install Node.js 20+ and re-run to enable 'xtester xphone'."
+    return
+  }
+  $nodeVerRaw = (& $node.Source --version 2>&1 | Out-String).Trim()
+  if ($nodeVerRaw -notmatch '^v(\d+)\.' -or [int]$Matches[1] -lt 20) {
+    Warn "Node.js $nodeVerRaw is older than v20; skipping $pkgName install."
+    return
+  }
+
+  $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ("xtester-xphone-" + [guid]::NewGuid().ToString("N"))
+  $tempNpmrc = Join-Path $tempRoot ".npmrc"
+  New-Item -ItemType Directory -Force -Path $XPhonePath | Out-Null
+  New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
+
+  try {
+    $npmInstallBase = @("install", "--prefix", $XPhonePath, "--no-progress", "--no-fund", "--no-audit")
+    if ($Source -eq "local") {
+      $localRoot = Resolve-LocalPackagePath
+      $packScript = Join-Path $localRoot "xphone\scripts\pack-npm.mjs"
+      if (-not (Test-Path -LiteralPath $packScript -PathType Leaf)) {
+        Warn "Local xphone pack script not found at $packScript; skipping XPhone component install."
+        return
+      }
+      Invoke-Step "Packing and installing $pkgName from local source" {
+        $stageDir = Join-Path $tempRoot "pkg"
+        $packOut = & $node.Source $packScript --out-dir $stageDir
+        if ($LASTEXITCODE -ne 0) { throw "pack-npm.mjs failed with exit code $LASTEXITCODE" }
+        $packInfo = ($packOut | Select-Object -Last 1) | ConvertFrom-Json
+        Invoke-External $npm.Source ($npmInstallBase + @($packInfo.tarball))
+      }
+    } else {
+      $registryNormalized = $NpmFeedUrl.TrimEnd('/') + '/'
+      $npmArgs = $npmInstallBase + @("--registry", $registryNormalized)
+      $activeNpmrc = ""
+
+      $az = Get-Command "az" -ErrorAction SilentlyContinue
+      if ($az) {
+        $azToken = & {
+          $ErrorActionPreference = "Continue"
+          & $az.Source account get-access-token --resource $azureArtifactsResource --query accessToken -o tsv 2>$null
+        }
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace(($azToken | Out-String))) {
+          $authPrefix = $registryNormalized -replace '^https?:', ''
+          $npmrcBody = "registry=$registryNormalized`n${authPrefix}:_authToken=$(($azToken | Out-String).Trim())`n"
+          [IO.File]::WriteAllText($tempNpmrc, $npmrcBody, [Text.UTF8Encoding]::new($false))
+          $activeNpmrc = $tempNpmrc
+          $npmArgs += @("--userconfig", $tempNpmrc)
+        }
+      }
+
+      $targetXPhoneVersion = $XPhoneVersion
+      if (-not $Force -and [string]::IsNullOrWhiteSpace($targetXPhoneVersion)) {
+        $targetXPhoneVersion = Get-LatestXPhoneVersionFromFeed $npm.Source $registryNormalized $activeNpmrc $pkgName
+      }
+      $installedXPhoneVersion = Get-InstalledXPhoneVersion $XPhonePath
+      if (-not $Force -and $targetXPhoneVersion -and $installedXPhoneVersion -eq $targetXPhoneVersion) {
+        Success "Managed $pkgName $installedXPhoneVersion is current; skipped npm install."
+      } else {
+        $pkgSpec = if ([string]::IsNullOrWhiteSpace($targetXPhoneVersion)) { $pkgName } else { "${pkgName}@${targetXPhoneVersion}" }
+        Invoke-Step "Installing $pkgSpec into $XPhonePath" {
+          Invoke-External $npm.Source ($npmArgs + @($pkgSpec))
+        }
+      }
+    }
+
+    $xtesterExe = Join-Path (Split-Path -Parent $VenvPython) "xtester.exe"
+    if (Test-Path -LiteralPath $xtesterExe -PathType Leaf) {
+      $prevXPhoneDir = $env:XTESTER_XPHONE_DIR
+      try {
+        $env:XTESTER_XPHONE_DIR = $XPhonePath
+        $ver = & {
+          $ErrorActionPreference = "Continue"
+          & $xtesterExe xphone --version 2>$null
+        }
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace(($ver | Out-String))) {
+          Success "Verified 'xtester xphone' component v$(($ver | Out-String).Trim())"
+        }
+      } finally {
+        if ($null -eq $prevXPhoneDir) { Remove-Item Env:\XTESTER_XPHONE_DIR -ErrorAction SilentlyContinue }
+        else { $env:XTESTER_XPHONE_DIR = $prevXPhoneDir }
+      }
+    }
+  }
+  catch {
+    Warn "XPhone component installation failed: $($_.Exception.Message)"
+    Warn "Core XTester MCP remains installed. Sign in with 'az login' (or configure DeepStudio npm auth via vsts-npm-auth / ~/.npmrc) and re-run to install $pkgName."
+  }
+  finally {
+    if (Test-Path -LiteralPath $tempRoot) {
+      Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
 # Entry point
 Write-Host ""
 Write-Host "  __  __    _____         _            " -ForegroundColor Magenta
@@ -1414,9 +1556,12 @@ Invoke-Step "Recording validated XTester readiness" {
   Invoke-External $venvPython $readinessArguments
 }
 
+Install-XPhoneComponent $venvPython
+
 Write-Host ""
 Success "X-Tester MCP installation complete."
 Info "Server name: $ServerName"
 Info "Managed venv: $VenvPath"
+Info "Managed XPhone: $XPhonePath"
 Info "MCP command: $xtesterMcp"
 Info "Reconnect or restart registered clients to refresh MCP and skill discovery."
