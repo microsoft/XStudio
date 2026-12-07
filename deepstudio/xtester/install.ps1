@@ -52,7 +52,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$Script:InstallerVersion = "1.13.9"
+$Script:InstallerVersion = "1.13.10"
 $Script:RuntimeMutationStarted = $false
 
 if ($Help) {
@@ -1356,6 +1356,131 @@ function Get-LatestXPhoneVersionFromFeed([string]$NpmPath, [string]$RegistryUrl,
   return $null
 }
 
+function Test-XPhoneFeedToken([string]$RegistryUrl, [string]$PackageName, [string]$Token) {
+  if ([string]::IsNullOrWhiteSpace($Token)) { return $null }
+  $pkgUrl = $RegistryUrl + [uri]::EscapeDataString($PackageName)
+  try {
+    $meta = Invoke-RestMethod -UseBasicParsing -Uri $pkgUrl -Headers @{ Authorization = "Bearer $Token" } -Method Get -TimeoutSec 15 -ErrorAction Stop
+    $latest = $null
+    if ($meta -and $meta.'dist-tags' -and $meta.'dist-tags'.latest) {
+      $latest = ([string]$meta.'dist-tags'.latest).Trim()
+    }
+    return [pscustomobject]@{ Valid = $true; LatestVersion = $latest }
+  } catch {
+    return $null
+  }
+}
+
+function Resolve-XPhoneFeedAuth([string]$VenvPython, [string]$RegistryUrl, [string]$PackageName) {
+  $azureArtifactsResource = "499b84ac-1321-427f-aa17-267ca6975798"
+  $msftTenantId = "72f988bf-86f1-41af-91ab-2d7cd011db47"
+
+  # 1. Reuse artifacts-keyring already installed in the managed XTester venv
+  #    (same MSAL Silent / WAM broker auth path that pip just used).
+  if ($VenvPython -and (Test-Path -LiteralPath $VenvPython -PathType Leaf)) {
+    $keyringProbe = @'
+import sys, keyring
+cred = keyring.get_credential(sys.argv[1], None)
+if cred and cred.password:
+    print(cred.password)
+'@
+    $krRaw = & {
+      $ErrorActionPreference = "Continue"
+      & $VenvPython -I -c $keyringProbe $RegistryUrl 2>$null
+    }
+    if ($LASTEXITCODE -eq 0) {
+      $krToken = (($krRaw | Select-Object -Last 1) | Out-String).Trim()
+      $check = Test-XPhoneFeedToken $RegistryUrl $PackageName $krToken
+      if ($check) {
+        return [pscustomobject]@{ Token = $krToken; LatestVersion = $check.LatestVersion; Source = "artifacts-keyring" }
+      }
+    }
+  }
+
+  # 2. Fall back to Azure CLI (default tenant first, then Microsoft Corp tenant if applicable).
+  $az = Get-Command "az" -ErrorAction SilentlyContinue
+  if ($az) {
+    $azArgSets = @(
+      ,@("account", "get-access-token", "--resource", $azureArtifactsResource, "--query", "accessToken", "-o", "tsv")
+    )
+    if ($RegistryUrl -match '(?i)pkgs\.dev\.azure\.com/microsoft/|microsoft\.pkgs\.visualstudio\.com/') {
+      $azArgSets += ,@("account", "get-access-token", "--resource", $azureArtifactsResource, "--tenant", $msftTenantId, "--query", "accessToken", "-o", "tsv")
+    }
+    foreach ($azArgs in $azArgSets) {
+      $azRaw = & {
+        $ErrorActionPreference = "Continue"
+        & $az.Source @azArgs 2>$null
+      }
+      if ($LASTEXITCODE -ne 0) { continue }
+      $azToken = (($azRaw | Select-Object -Last 1) | Out-String).Trim()
+      $check = Test-XPhoneFeedToken $RegistryUrl $PackageName $azToken
+      if ($check) {
+        return [pscustomobject]@{ Token = $azToken; LatestVersion = $check.LatestVersion; Source = "az-cli" }
+      }
+    }
+  }
+
+  return $null
+}
+
+function Write-XPhoneTempNpmrc([string]$Path, [string]$RegistryUrl, [string]$Token, [string]$AuthMode = "basic") {
+  $primaryPrefix = $RegistryUrl -replace '^https?:', ''
+  $prefixes = New-Object System.Collections.Generic.List[string]
+  foreach ($candidate in @(
+    $primaryPrefix,
+    ($primaryPrefix -replace 'registry/$', ''),
+    ($primaryPrefix -replace '^//pkgs\.dev\.azure\.com/([^/]+)/', '//$1.pkgs.visualstudio.com/'),
+    ($primaryPrefix -replace '^//([^/.]+)\.pkgs\.visualstudio\.com/', '//pkgs.dev.azure.com/$1/')
+  )) {
+    if ($candidate -and -not $prefixes.Contains($candidate)) { [void]$prefixes.Add($candidate) }
+    $trimmed = $candidate -replace 'registry/$', ''
+    if ($trimmed -and -not $prefixes.Contains($trimmed)) { [void]$prefixes.Add($trimmed) }
+  }
+
+  $lines = New-Object System.Collections.Generic.List[string]
+  [void]$lines.Add("registry=$RegistryUrl")
+  [void]$lines.Add("@deepstudio:registry=$RegistryUrl")
+  $b64Token = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Token))
+  foreach ($prefix in $prefixes) {
+    if ($AuthMode -eq "bearer") {
+      [void]$lines.Add("${prefix}:_authToken=$Token")
+    } else {
+      [void]$lines.Add("${prefix}:username=VssSessionToken")
+      [void]$lines.Add("${prefix}:_password=$b64Token")
+      [void]$lines.Add("${prefix}:email=xtester@localhost")
+    }
+  }
+  [IO.File]::WriteAllText($Path, (($lines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+}
+
+function Invoke-WithCleanNpmEnv([string]$WorkingDir, [scriptblock]$Script) {
+  $npmEnvVars = @(
+    "npm_config_registry",
+    "npm_config_userconfig",
+    "npm_config_globalconfig",
+    "npm_config__authtoken",
+    "npm_config__auth",
+    "npm_config__password",
+    "npm_config_always_auth"
+  )
+  $saved = @{}
+  foreach ($name in $npmEnvVars) {
+    $saved[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
+    Remove-Item "Env:\$name" -ErrorAction SilentlyContinue
+  }
+  Push-Location -LiteralPath $WorkingDir
+  try {
+    & $Script
+  }
+  finally {
+    Pop-Location
+    foreach ($name in $npmEnvVars) {
+      if ($null -eq $saved[$name]) { Remove-Item "Env:\$name" -ErrorAction SilentlyContinue }
+      else { [Environment]::SetEnvironmentVariable($name, $saved[$name], "Process") }
+    }
+  }
+}
+
 function Install-XPhoneComponent([string]$VenvPython) {
   if ($SkipXPhone) {
     Info "Skipping XPhone component install (-SkipXPhone)."
@@ -1363,7 +1488,6 @@ function Install-XPhoneComponent([string]$VenvPython) {
   }
 
   $pkgName = "@deepstudio/xphone"
-  $azureArtifactsResource = "499b84ac-1321-427f-aa17-267ca6975798"
   $node = Get-Command "node" -ErrorAction SilentlyContinue
   $npm = Get-Command "npm" -ErrorAction SilentlyContinue
   if (-not $node -or -not $npm) {
@@ -1378,6 +1502,7 @@ function Install-XPhoneComponent([string]$VenvPython) {
 
   $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ("xtester-xphone-" + [guid]::NewGuid().ToString("N"))
   $tempNpmrc = Join-Path $tempRoot ".npmrc"
+  $tempGlobalNpmrc = Join-Path $tempRoot "global.npmrc"
   New-Item -ItemType Directory -Force -Path $XPhonePath | Out-Null
   New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
 
@@ -1395,39 +1520,52 @@ function Install-XPhoneComponent([string]$VenvPython) {
         $packOut = & $node.Source $packScript --out-dir $stageDir
         if ($LASTEXITCODE -ne 0) { throw "pack-npm.mjs failed with exit code $LASTEXITCODE" }
         $packInfo = ($packOut | Select-Object -Last 1) | ConvertFrom-Json
-        Invoke-External $npm.Source ($npmInstallBase + @($packInfo.tarball))
+        Invoke-WithCleanNpmEnv $XPhonePath {
+          Invoke-External $npm.Source ($npmInstallBase + @($packInfo.tarball))
+        }
       }
     } else {
       $registryNormalized = $NpmFeedUrl.TrimEnd('/') + '/'
       $npmArgs = $npmInstallBase + @("--registry", $registryNormalized)
       $activeNpmrc = ""
+      $feedAuth = Resolve-XPhoneFeedAuth $VenvPython $registryNormalized $pkgName
 
-      $az = Get-Command "az" -ErrorAction SilentlyContinue
-      if ($az) {
-        $azToken = & {
-          $ErrorActionPreference = "Continue"
-          & $az.Source account get-access-token --resource $azureArtifactsResource --query accessToken -o tsv 2>$null
-        }
-        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace(($azToken | Out-String))) {
-          $authPrefix = $registryNormalized -replace '^https?:', ''
-          $npmrcBody = "registry=$registryNormalized`n${authPrefix}:_authToken=$(($azToken | Out-String).Trim())`n"
-          [IO.File]::WriteAllText($tempNpmrc, $npmrcBody, [Text.UTF8Encoding]::new($false))
-          $activeNpmrc = $tempNpmrc
-          $npmArgs += @("--userconfig", $tempNpmrc)
-        }
+      if ($feedAuth) {
+        Info "Acquired DeepStudio npm feed token via $($feedAuth.Source)"
+        Write-XPhoneTempNpmrc $tempNpmrc $registryNormalized $feedAuth.Token "basic"
+        [IO.File]::WriteAllText($tempGlobalNpmrc, "", [Text.UTF8Encoding]::new($false))
+        $activeNpmrc = $tempNpmrc
+        $npmArgs += @("--userconfig", $tempNpmrc, "--globalconfig", $tempGlobalNpmrc)
       }
 
       $targetXPhoneVersion = $XPhoneVersion
       if (-not $Force -and [string]::IsNullOrWhiteSpace($targetXPhoneVersion)) {
-        $targetXPhoneVersion = Get-LatestXPhoneVersionFromFeed $npm.Source $registryNormalized $activeNpmrc $pkgName
+        if ($feedAuth -and $feedAuth.LatestVersion) {
+          $targetXPhoneVersion = $feedAuth.LatestVersion
+        } else {
+          $targetXPhoneVersion = Get-LatestXPhoneVersionFromFeed $npm.Source $registryNormalized $activeNpmrc $pkgName
+        }
       }
       $installedXPhoneVersion = Get-InstalledXPhoneVersion $XPhonePath
       if (-not $Force -and $targetXPhoneVersion -and $installedXPhoneVersion -eq $targetXPhoneVersion) {
         Success "Managed $pkgName $installedXPhoneVersion is current; skipped npm install."
       } else {
         $pkgSpec = if ([string]::IsNullOrWhiteSpace($targetXPhoneVersion)) { $pkgName } else { "${pkgName}@${targetXPhoneVersion}" }
+        $lockFile = Join-Path $XPhonePath "package-lock.json"
+        if (Test-Path -LiteralPath $lockFile -PathType Leaf) {
+          Remove-Item -LiteralPath $lockFile -Force -ErrorAction SilentlyContinue
+        }
         Invoke-Step "Installing $pkgSpec into $XPhonePath" {
-          Invoke-External $npm.Source ($npmArgs + @($pkgSpec))
+          Invoke-WithCleanNpmEnv $XPhonePath {
+            try {
+              Invoke-External $npm.Source ($npmArgs + @($pkgSpec))
+            } catch {
+              if (-not $feedAuth) { throw }
+              Warn "npm install with Basic auth failed; retrying once with Bearer token auth."
+              Write-XPhoneTempNpmrc $tempNpmrc $registryNormalized $feedAuth.Token "bearer"
+              Invoke-External $npm.Source ($npmArgs + @($pkgSpec))
+            }
+          }
         }
       }
     }
@@ -1441,8 +1579,9 @@ function Install-XPhoneComponent([string]$VenvPython) {
           $ErrorActionPreference = "Continue"
           & $xtesterExe xphone --version 2>$null
         }
-        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace(($ver | Out-String))) {
-          Success "Verified 'xtester xphone' component v$(($ver | Out-String).Trim())"
+        $verText = ($ver | Out-String).Trim()
+        if ($LASTEXITCODE -eq 0 -and $verText -match '^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$') {
+          Success "Verified 'xtester xphone' component v$verText"
         }
       } finally {
         if ($null -eq $prevXPhoneDir) { Remove-Item Env:\XTESTER_XPHONE_DIR -ErrorAction SilentlyContinue }
