@@ -52,7 +52,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$Script:InstallerVersion = "1.13.10"
+$Script:InstallerVersion = "1.13.11"
 $Script:RuntimeMutationStarted = $false
 
 if ($Help) {
@@ -771,6 +771,133 @@ function New-ManagedVenv($PythonInfo) {
   return $venvPython
 }
 
+function Normalize-IndexUrl([string]$Url) {
+  if ([string]::IsNullOrWhiteSpace($Url)) { return "" }
+  return $Url.Trim().TrimEnd('/').ToLowerInvariant()
+}
+
+function Format-SafeUrlForLog([string]$Url) {
+  try {
+    $uri = [System.Uri]$Url
+    $port = if ($uri.IsDefaultPort) { "" } else { ":$($uri.Port)" }
+    return "$($uri.Scheme)://$($uri.Host)$port$($uri.AbsolutePath)"
+  }
+  catch {
+    return "<configured index>"
+  }
+}
+
+function Get-ConfiguredPipIndexUrl([string]$VenvPython) {
+  $candidate = $env:PIP_INDEX_URL
+  if ([string]::IsNullOrWhiteSpace($candidate) -and -not [string]::IsNullOrWhiteSpace($VenvPython)) {
+    # `pip config list` merges global (e.g. C:\ProgramData\pip\pip.ini), user,
+    # and site configs, whereas `pip config get` without --global misses global.
+    $raw = & {
+      $ErrorActionPreference = "Continue"
+      try {
+        & $VenvPython -m pip config list 2>$null
+      }
+      catch {
+        $null
+      }
+    }
+    if ($LASTEXITCODE -eq 0 -and $raw) {
+      $text = ($raw | Out-String)
+      foreach ($pattern in @('(?m)^\s*global\.index-url\s*=\s*[''"]?([^\r\n''"]+)[''"]?\s*$', '(?m)^\s*install\.index-url\s*=\s*[''"]?([^\r\n''"]+)[''"]?\s*$')) {
+        $match = [regex]::Match($text, $pattern)
+        if ($match.Success) {
+          $candidate = $match.Groups[1].Value.Trim()
+          break
+        }
+      }
+    }
+  }
+  if ([string]::IsNullOrWhiteSpace($candidate)) { return $null }
+  if ($candidate -notmatch '^https://') { return $null }
+  if ((Normalize-IndexUrl $candidate) -eq (Normalize-IndexUrl $FeedUrl)) { return $null }
+  return $candidate
+}
+
+function Resolve-XTesterExtraIndexUrls([string]$VenvPython) {
+  $defaultExtra = "https://pypi.org/simple"
+  $mirrorExtra = "https://packagefeedproxy.microsoft.io/pypi/simple/"
+  $defaultNorm = Normalize-IndexUrl $defaultExtra
+  $requestedNorm = Normalize-IndexUrl $ExtraIndexUrl
+  if (-not [string]::IsNullOrWhiteSpace($requestedNorm) -and $requestedNorm -ne $defaultNorm) {
+    return @($ExtraIndexUrl)
+  }
+
+  $candidates = New-Object System.Collections.Generic.List[string]
+  $seen = @{}
+  $addCandidate = {
+    param([string]$Url)
+    if ([string]::IsNullOrWhiteSpace($Url)) { return }
+    $norm = Normalize-IndexUrl $Url
+    if (-not $seen.ContainsKey($norm)) {
+      $seen[$norm] = $true
+      [void]$candidates.Add($Url)
+    }
+  }
+
+  # Prefer an HTTPS mirror already configured in pip (for example
+  # packagefeedproxy.microsoft.io in pip.ini) so corporate TLS policies do
+  # not intercept files.pythonhosted.org before fallback runs.
+  $configured = Get-ConfiguredPipIndexUrl $VenvPython
+  if ($configured) {
+    & $addCandidate $configured
+  }
+  & $addCandidate $defaultExtra
+  & $addCandidate $mirrorExtra
+  return $candidates.ToArray()
+}
+
+function Invoke-XTesterFeedPip(
+  [string]$VenvPython,
+  [string[]]$CommandArgs,
+  [string[]]$TargetArgs = @(),
+  [switch]$CaptureOutput,
+  [string]$FailureMessage = ""
+) {
+  $extraUrls = @(Resolve-XTesterExtraIndexUrls $VenvPython)
+  for ($i = 0; $i -lt $extraUrls.Count; $i++) {
+    $extraUrl = $extraUrls[$i]
+    $fullArgs = @($CommandArgs) + @("--index-url", $FeedUrl, "--extra-index-url", $extraUrl) + @($TargetArgs)
+    if ($CaptureOutput) {
+      $raw = & {
+        $ErrorActionPreference = "Continue"
+        & $VenvPython @fullArgs 2>&1
+      }
+      if ($LASTEXITCODE -eq 0) {
+        return ($raw | Out-String)
+      }
+      if ($i + 1 -lt $extraUrls.Count) {
+        Warn "Feed query failed via extra index '$(Format-SafeUrlForLog $extraUrl)'. Retrying with '$(Format-SafeUrlForLog $extraUrls[$i + 1])'."
+        continue
+      }
+      return $null
+    }
+
+    try {
+      Invoke-External $VenvPython $fullArgs
+      if ($i -gt 0) {
+        Success "Install succeeded with fallback extra index: $(Format-SafeUrlForLog $extraUrl)"
+      }
+      return
+    }
+    catch {
+      $exitCode = $LASTEXITCODE
+      if ($i + 1 -lt $extraUrls.Count) {
+        Warn "Pip request failed via extra index '$(Format-SafeUrlForLog $extraUrl)'. Retrying with '$(Format-SafeUrlForLog $extraUrls[$i + 1])'."
+        continue
+      }
+      if (-not [string]::IsNullOrWhiteSpace($FailureMessage)) {
+        throw "$FailureMessage (exit code $exitCode). Client registration stopped."
+      }
+      throw
+    }
+  }
+}
+
 function Get-LatestXTesterVersionFromFeed([string]$VenvPython) {
   # Ask the feed directly for the newest published version instead of trusting
   # pip's `-U` against a possibly stale cached/locally-known index. We then pin
@@ -787,19 +914,12 @@ function Get-LatestXTesterVersionFromFeed([string]$VenvPython) {
   # 'MSAL Silent'") to *stderr*. Under the script-wide $ErrorActionPreference =
   # "Stop", Windows PowerShell 5.1 turns native-command stderr captured via
   # `2>&1` into a terminating NativeCommandError, aborting the installer even
-  # though the call succeeded. Relax the preference locally so those stderr
-  # lines are captured as plain text and we can rely on $LASTEXITCODE instead.
-  $raw = & {
-    $ErrorActionPreference = "Continue"
-    & $VenvPython @(
-      "-m", "pip", "index", "versions", "xtester",
-      "--no-cache-dir",
-      "--index-url", $FeedUrl,
-      "--extra-index-url", $ExtraIndexUrl
-    ) 2>&1
-  }
-  if ($LASTEXITCODE -ne 0) { return $null }
-  $text = ($raw | Out-String)
+  # though the call succeeded. Invoke-XTesterFeedPip -CaptureOutput relaxes the
+  # preference locally and checks $LASTEXITCODE instead.
+  $text = Invoke-XTesterFeedPip -VenvPython $VenvPython `
+    -CommandArgs @("-m", "pip", "index", "versions", "xtester", "--no-cache-dir") `
+    -CaptureOutput
+  if ([string]::IsNullOrWhiteSpace($text)) { return $null }
   $match = [regex]::Match($text, 'xtester\s*\(([^)]+)\)')
   if ($match.Success) { return $match.Groups[1].Value.Trim() }
   $match = [regex]::Match($text, 'LATEST:\s*([^\s]+)')
@@ -852,19 +972,20 @@ function Ensure-XTesterLaunchers([string]$VenvPython, [string]$WheelPath = "") {
 
   Warn "Repairing missing XTester launchers at installed version $repairVersion without changing dependencies."
   Start-XTesterRuntimeMutation
-  $repairArgs = @(
+  $repairBaseArgs = @(
     "-m", "pip", "install", "--progress-bar", "off", "--force-reinstall", "--no-deps",
     "xtester==$repairVersion"
   )
   if ($WheelPath) {
-    $repairArgs += $WheelPath
+    & $VenvPython @($repairBaseArgs + @($WheelPath))
+    if ($LASTEXITCODE -ne 0) {
+      throw "XTester launcher repair failed (exit code $LASTEXITCODE). Client registration stopped."
+    }
   } else {
-    $repairArgs += @("--index-url", $FeedUrl, "--extra-index-url", $ExtraIndexUrl)
-  }
-  # Do not include feed URLs in an exception: they may contain credentials.
-  & $VenvPython @repairArgs
-  if ($LASTEXITCODE -ne 0) {
-    throw "XTester launcher repair failed (exit code $LASTEXITCODE). Client registration stopped."
+    # Do not include feed URLs in an exception: they may contain credentials.
+    Invoke-XTesterFeedPip -VenvPython $VenvPython `
+      -CommandArgs $repairBaseArgs `
+      -FailureMessage "XTester launcher repair failed"
   }
   if (Get-XTesterLauncherRepairVersion $VenvPython) {
     throw "XTester launchers are still missing after one repair attempt. Client registration stopped."
@@ -910,11 +1031,9 @@ function Install-XTesterIntoVenv([string]$VenvPython) {
         if (-not (Test-XTesterRemoteDependencies $VenvPython)) {
           Warn "Repairing missing Remote dependencies at installed XTester version $installedVersion."
           Start-XTesterRuntimeMutation
-          Invoke-External $VenvPython @(
-            "-m", "pip", "install", "--progress-bar", "off",
-            "--index-url", $FeedUrl, "--extra-index-url", $ExtraIndexUrl,
-            "xtester[remote]==$installedVersion"
-          )
+          Invoke-XTesterFeedPip -VenvPython $VenvPython `
+            -CommandArgs @("-m", "pip", "install", "--progress-bar", "off") `
+            -TargetArgs @("xtester[remote]==$installedVersion")
           if (-not (Test-XTesterRemoteDependencies $VenvPython)) {
             throw "Remote dependencies are still unavailable after one repair attempt. Client registration stopped."
           }
@@ -970,47 +1089,9 @@ function Install-XTesterIntoVenv([string]$VenvPython) {
       # version on the private feed can be ignored (pip's -U only upgrades
       # within the versions it already knows about), leaving the venv pinned
       # to an older release even though a newer one is available.
-      $primaryExtraIndexUrl = $ExtraIndexUrl
-      $fallbackExtraIndexUrl = "https://packagefeedproxy.microsoft.io/pypi/simple/"
-      $pipArgs = @(
-        "-m", "pip", "install", "--progress-bar", "off", "-U", "--prefer-binary", "--no-cache-dir",
-        "--index-url", $FeedUrl,
-        "--extra-index-url", $primaryExtraIndexUrl,
-        $packageSpec
-      )
-
-      try {
-        Invoke-External $VenvPython $pipArgs
-      }
-      catch {
-        $errorText = "$($_.Exception.Message)"
-        $normalize = {
-          param([string]$url)
-          if ([string]::IsNullOrWhiteSpace($url)) { return "" }
-          return $url.Trim().TrimEnd('/').ToLowerInvariant()
-        }
-        $isNetworkFetchFailure = (
-          $errorText -match '(?i)ssl|tls|handshake|certificate|connection|timed out|read timed out|proxy|files\.pythonhosted\.org|pypi\.org'
-        )
-        $shouldRetryWithProxy = (
-          $Source -eq "private-feed" -and
-          (& $normalize $primaryExtraIndexUrl) -ne (& $normalize $fallbackExtraIndexUrl) -and
-          $isNetworkFetchFailure
-        )
-
-        if (-not $shouldRetryWithProxy) {
-          throw
-        }
-
-        Warn "Install failed via extra index '$primaryExtraIndexUrl'. Retrying once with Microsoft packagefeedproxy mirror."
-        Invoke-External $VenvPython @(
-          "-m", "pip", "install", "--progress-bar", "off", "-U", "--prefer-binary", "--no-cache-dir",
-          "--index-url", $FeedUrl,
-          "--extra-index-url", $fallbackExtraIndexUrl,
-          $packageSpec
-        )
-        Success "Install succeeded with fallback extra index: $fallbackExtraIndexUrl"
-      }
+      Invoke-XTesterFeedPip -VenvPython $VenvPython `
+        -CommandArgs @("-m", "pip", "install", "--progress-bar", "off", "-U", "--prefer-binary", "--no-cache-dir") `
+        -TargetArgs @($packageSpec)
     }
     Ensure-XTesterLaunchers $VenvPython
   }
