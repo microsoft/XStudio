@@ -35,6 +35,14 @@ param(
 
   [string]$ExtraIndexUrl = "https://pypi.org/simple",
 
+  [string]$XPhonePath = (Join-Path $env:LOCALAPPDATA "XTester\xphone"),
+
+  [string]$XPhoneVersion,
+
+  [string]$NpmFeedUrl = "https://pkgs.dev.azure.com/microsoft/OS/_packaging/DeepStudio/npm/registry/",
+
+  [switch]$SkipXPhone,
+
   [switch]$Force,
 
   [switch]$SkipClientInstall,
@@ -44,7 +52,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$Script:InstallerVersion = "1.13.6"
+$Script:InstallerVersion = "1.13.11"
 $Script:RuntimeMutationStarted = $false
 
 if ($Help) {
@@ -57,6 +65,10 @@ Parameters:
   -Client <name[]>               copilot, claude-desktop, claude-code, vscode, or all
   -VenvPath <path>               Managed MCP virtual environment
   -LocalPath <path>              Package root for -Source local
+  -XPhonePath <path>             Managed XPhone npm component directory
+  -XPhoneVersion <version>       Optional @deepstudio/xphone version
+  -NpmFeedUrl <url>              Private npm registry URL for XPhone
+  -SkipXPhone                    Skip installing the @deepstudio/xphone component
   -Force                         Recreate the managed environment
   -SkipClientInstall             Do not install missing client CLIs
   -Help                          Show this help without changing local state
@@ -759,6 +771,133 @@ function New-ManagedVenv($PythonInfo) {
   return $venvPython
 }
 
+function Normalize-IndexUrl([string]$Url) {
+  if ([string]::IsNullOrWhiteSpace($Url)) { return "" }
+  return $Url.Trim().TrimEnd('/').ToLowerInvariant()
+}
+
+function Format-SafeUrlForLog([string]$Url) {
+  try {
+    $uri = [System.Uri]$Url
+    $port = if ($uri.IsDefaultPort) { "" } else { ":$($uri.Port)" }
+    return "$($uri.Scheme)://$($uri.Host)$port$($uri.AbsolutePath)"
+  }
+  catch {
+    return "<configured index>"
+  }
+}
+
+function Get-ConfiguredPipIndexUrl([string]$VenvPython) {
+  $candidate = $env:PIP_INDEX_URL
+  if ([string]::IsNullOrWhiteSpace($candidate) -and -not [string]::IsNullOrWhiteSpace($VenvPython)) {
+    # `pip config list` merges global (e.g. C:\ProgramData\pip\pip.ini), user,
+    # and site configs, whereas `pip config get` without --global misses global.
+    $raw = & {
+      $ErrorActionPreference = "Continue"
+      try {
+        & $VenvPython -m pip config list 2>$null
+      }
+      catch {
+        $null
+      }
+    }
+    if ($LASTEXITCODE -eq 0 -and $raw) {
+      $text = ($raw | Out-String)
+      foreach ($pattern in @('(?m)^\s*global\.index-url\s*=\s*[''"]?([^\r\n''"]+)[''"]?\s*$', '(?m)^\s*install\.index-url\s*=\s*[''"]?([^\r\n''"]+)[''"]?\s*$')) {
+        $match = [regex]::Match($text, $pattern)
+        if ($match.Success) {
+          $candidate = $match.Groups[1].Value.Trim()
+          break
+        }
+      }
+    }
+  }
+  if ([string]::IsNullOrWhiteSpace($candidate)) { return $null }
+  if ($candidate -notmatch '^https://') { return $null }
+  if ((Normalize-IndexUrl $candidate) -eq (Normalize-IndexUrl $FeedUrl)) { return $null }
+  return $candidate
+}
+
+function Resolve-XTesterExtraIndexUrls([string]$VenvPython) {
+  $defaultExtra = "https://pypi.org/simple"
+  $mirrorExtra = "https://packagefeedproxy.microsoft.io/pypi/simple/"
+  $defaultNorm = Normalize-IndexUrl $defaultExtra
+  $requestedNorm = Normalize-IndexUrl $ExtraIndexUrl
+  if (-not [string]::IsNullOrWhiteSpace($requestedNorm) -and $requestedNorm -ne $defaultNorm) {
+    return @($ExtraIndexUrl)
+  }
+
+  $candidates = New-Object System.Collections.Generic.List[string]
+  $seen = @{}
+  $addCandidate = {
+    param([string]$Url)
+    if ([string]::IsNullOrWhiteSpace($Url)) { return }
+    $norm = Normalize-IndexUrl $Url
+    if (-not $seen.ContainsKey($norm)) {
+      $seen[$norm] = $true
+      [void]$candidates.Add($Url)
+    }
+  }
+
+  # Prefer an HTTPS mirror already configured in pip (for example
+  # packagefeedproxy.microsoft.io in pip.ini) so corporate TLS policies do
+  # not intercept files.pythonhosted.org before fallback runs.
+  $configured = Get-ConfiguredPipIndexUrl $VenvPython
+  if ($configured) {
+    & $addCandidate $configured
+  }
+  & $addCandidate $defaultExtra
+  & $addCandidate $mirrorExtra
+  return $candidates.ToArray()
+}
+
+function Invoke-XTesterFeedPip(
+  [string]$VenvPython,
+  [string[]]$CommandArgs,
+  [string[]]$TargetArgs = @(),
+  [switch]$CaptureOutput,
+  [string]$FailureMessage = ""
+) {
+  $extraUrls = @(Resolve-XTesterExtraIndexUrls $VenvPython)
+  for ($i = 0; $i -lt $extraUrls.Count; $i++) {
+    $extraUrl = $extraUrls[$i]
+    $fullArgs = @($CommandArgs) + @("--index-url", $FeedUrl, "--extra-index-url", $extraUrl) + @($TargetArgs)
+    if ($CaptureOutput) {
+      $raw = & {
+        $ErrorActionPreference = "Continue"
+        & $VenvPython @fullArgs 2>&1
+      }
+      if ($LASTEXITCODE -eq 0) {
+        return ($raw | Out-String)
+      }
+      if ($i + 1 -lt $extraUrls.Count) {
+        Warn "Feed query failed via extra index '$(Format-SafeUrlForLog $extraUrl)'. Retrying with '$(Format-SafeUrlForLog $extraUrls[$i + 1])'."
+        continue
+      }
+      return $null
+    }
+
+    try {
+      Invoke-External $VenvPython $fullArgs
+      if ($i -gt 0) {
+        Success "Install succeeded with fallback extra index: $(Format-SafeUrlForLog $extraUrl)"
+      }
+      return
+    }
+    catch {
+      $exitCode = $LASTEXITCODE
+      if ($i + 1 -lt $extraUrls.Count) {
+        Warn "Pip request failed via extra index '$(Format-SafeUrlForLog $extraUrl)'. Retrying with '$(Format-SafeUrlForLog $extraUrls[$i + 1])'."
+        continue
+      }
+      if (-not [string]::IsNullOrWhiteSpace($FailureMessage)) {
+        throw "$FailureMessage (exit code $exitCode). Client registration stopped."
+      }
+      throw
+    }
+  }
+}
+
 function Get-LatestXTesterVersionFromFeed([string]$VenvPython) {
   # Ask the feed directly for the newest published version instead of trusting
   # pip's `-U` against a possibly stale cached/locally-known index. We then pin
@@ -775,19 +914,12 @@ function Get-LatestXTesterVersionFromFeed([string]$VenvPython) {
   # 'MSAL Silent'") to *stderr*. Under the script-wide $ErrorActionPreference =
   # "Stop", Windows PowerShell 5.1 turns native-command stderr captured via
   # `2>&1` into a terminating NativeCommandError, aborting the installer even
-  # though the call succeeded. Relax the preference locally so those stderr
-  # lines are captured as plain text and we can rely on $LASTEXITCODE instead.
-  $raw = & {
-    $ErrorActionPreference = "Continue"
-    & $VenvPython @(
-      "-m", "pip", "index", "versions", "xtester",
-      "--no-cache-dir",
-      "--index-url", $FeedUrl,
-      "--extra-index-url", $ExtraIndexUrl
-    ) 2>&1
-  }
-  if ($LASTEXITCODE -ne 0) { return $null }
-  $text = ($raw | Out-String)
+  # though the call succeeded. Invoke-XTesterFeedPip -CaptureOutput relaxes the
+  # preference locally and checks $LASTEXITCODE instead.
+  $text = Invoke-XTesterFeedPip -VenvPython $VenvPython `
+    -CommandArgs @("-m", "pip", "index", "versions", "xtester", "--no-cache-dir") `
+    -CaptureOutput
+  if ([string]::IsNullOrWhiteSpace($text)) { return $null }
   $match = [regex]::Match($text, 'xtester\s*\(([^)]+)\)')
   if ($match.Success) { return $match.Groups[1].Value.Trim() }
   $match = [regex]::Match($text, 'LATEST:\s*([^\s]+)')
@@ -840,19 +972,20 @@ function Ensure-XTesterLaunchers([string]$VenvPython, [string]$WheelPath = "") {
 
   Warn "Repairing missing XTester launchers at installed version $repairVersion without changing dependencies."
   Start-XTesterRuntimeMutation
-  $repairArgs = @(
+  $repairBaseArgs = @(
     "-m", "pip", "install", "--progress-bar", "off", "--force-reinstall", "--no-deps",
     "xtester==$repairVersion"
   )
   if ($WheelPath) {
-    $repairArgs += $WheelPath
+    & $VenvPython @($repairBaseArgs + @($WheelPath))
+    if ($LASTEXITCODE -ne 0) {
+      throw "XTester launcher repair failed (exit code $LASTEXITCODE). Client registration stopped."
+    }
   } else {
-    $repairArgs += @("--index-url", $FeedUrl, "--extra-index-url", $ExtraIndexUrl)
-  }
-  # Do not include feed URLs in an exception: they may contain credentials.
-  & $VenvPython @repairArgs
-  if ($LASTEXITCODE -ne 0) {
-    throw "XTester launcher repair failed (exit code $LASTEXITCODE). Client registration stopped."
+    # Do not include feed URLs in an exception: they may contain credentials.
+    Invoke-XTesterFeedPip -VenvPython $VenvPython `
+      -CommandArgs $repairBaseArgs `
+      -FailureMessage "XTester launcher repair failed"
   }
   if (Get-XTesterLauncherRepairVersion $VenvPython) {
     throw "XTester launchers are still missing after one repair attempt. Client registration stopped."
@@ -898,11 +1031,9 @@ function Install-XTesterIntoVenv([string]$VenvPython) {
         if (-not (Test-XTesterRemoteDependencies $VenvPython)) {
           Warn "Repairing missing Remote dependencies at installed XTester version $installedVersion."
           Start-XTesterRuntimeMutation
-          Invoke-External $VenvPython @(
-            "-m", "pip", "install", "--progress-bar", "off",
-            "--index-url", $FeedUrl, "--extra-index-url", $ExtraIndexUrl,
-            "xtester[remote]==$installedVersion"
-          )
+          Invoke-XTesterFeedPip -VenvPython $VenvPython `
+            -CommandArgs @("-m", "pip", "install", "--progress-bar", "off") `
+            -TargetArgs @("xtester[remote]==$installedVersion")
           if (-not (Test-XTesterRemoteDependencies $VenvPython)) {
             throw "Remote dependencies are still unavailable after one repair attempt. Client registration stopped."
           }
@@ -958,47 +1089,9 @@ function Install-XTesterIntoVenv([string]$VenvPython) {
       # version on the private feed can be ignored (pip's -U only upgrades
       # within the versions it already knows about), leaving the venv pinned
       # to an older release even though a newer one is available.
-      $primaryExtraIndexUrl = $ExtraIndexUrl
-      $fallbackExtraIndexUrl = "https://packagefeedproxy.microsoft.io/pypi/simple/"
-      $pipArgs = @(
-        "-m", "pip", "install", "--progress-bar", "off", "-U", "--prefer-binary", "--no-cache-dir",
-        "--index-url", $FeedUrl,
-        "--extra-index-url", $primaryExtraIndexUrl,
-        $packageSpec
-      )
-
-      try {
-        Invoke-External $VenvPython $pipArgs
-      }
-      catch {
-        $errorText = "$($_.Exception.Message)"
-        $normalize = {
-          param([string]$url)
-          if ([string]::IsNullOrWhiteSpace($url)) { return "" }
-          return $url.Trim().TrimEnd('/').ToLowerInvariant()
-        }
-        $isNetworkFetchFailure = (
-          $errorText -match '(?i)ssl|tls|handshake|certificate|connection|timed out|read timed out|proxy|files\.pythonhosted\.org|pypi\.org'
-        )
-        $shouldRetryWithProxy = (
-          $Source -eq "private-feed" -and
-          (& $normalize $primaryExtraIndexUrl) -ne (& $normalize $fallbackExtraIndexUrl) -and
-          $isNetworkFetchFailure
-        )
-
-        if (-not $shouldRetryWithProxy) {
-          throw
-        }
-
-        Warn "Install failed via extra index '$primaryExtraIndexUrl'. Retrying once with Microsoft packagefeedproxy mirror."
-        Invoke-External $VenvPython @(
-          "-m", "pip", "install", "--progress-bar", "off", "-U", "--prefer-binary", "--no-cache-dir",
-          "--index-url", $FeedUrl,
-          "--extra-index-url", $fallbackExtraIndexUrl,
-          $packageSpec
-        )
-        Success "Install succeeded with fallback extra index: $fallbackExtraIndexUrl"
-      }
+      Invoke-XTesterFeedPip -VenvPython $VenvPython `
+        -CommandArgs @("-m", "pip", "install", "--progress-bar", "off", "-U", "--prefer-binary", "--no-cache-dir") `
+        -TargetArgs @($packageSpec)
     }
     Ensure-XTesterLaunchers $VenvPython
   }
@@ -1319,6 +1412,275 @@ function Install-OptionalXTesterSkill([string]$VenvPython) {
   }
 }
 
+function Get-InstalledXPhoneVersion([string]$InstallDir) {
+  $pkgFile = Join-Path $InstallDir "node_modules\@deepstudio\xphone\package.json"
+  if (-not (Test-Path -LiteralPath $pkgFile -PathType Leaf)) { return $null }
+  try {
+    $parsed = Get-Content -Raw -LiteralPath $pkgFile | ConvertFrom-Json
+    if ($parsed.version) { return ([string]$parsed.version).Trim() }
+  } catch { }
+  return $null
+}
+
+function Get-LatestXPhoneVersionFromFeed([string]$NpmPath, [string]$RegistryUrl, [string]$UserConfigPath, [string]$PackageName) {
+  $viewArgs = @("view", $PackageName, "version", "--registry", $RegistryUrl)
+  if ($UserConfigPath -and (Test-Path -LiteralPath $UserConfigPath -PathType Leaf)) {
+    $viewArgs += @("--userconfig", $UserConfigPath)
+  }
+  $raw = & {
+    $ErrorActionPreference = "Continue"
+    & $NpmPath @viewArgs 2>$null
+  }
+  if ($LASTEXITCODE -ne 0) { return $null }
+  $text = ($raw | Out-String).Trim()
+  if ($text -match '^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$') { return $text }
+  return $null
+}
+
+function Test-XPhoneFeedToken([string]$RegistryUrl, [string]$PackageName, [string]$Token) {
+  if ([string]::IsNullOrWhiteSpace($Token)) { return $null }
+  $pkgUrl = $RegistryUrl + [uri]::EscapeDataString($PackageName)
+  try {
+    $meta = Invoke-RestMethod -UseBasicParsing -Uri $pkgUrl -Headers @{ Authorization = "Bearer $Token" } -Method Get -TimeoutSec 15 -ErrorAction Stop
+    $latest = $null
+    if ($meta -and $meta.'dist-tags' -and $meta.'dist-tags'.latest) {
+      $latest = ([string]$meta.'dist-tags'.latest).Trim()
+    }
+    return [pscustomobject]@{ Valid = $true; LatestVersion = $latest }
+  } catch {
+    return $null
+  }
+}
+
+function Resolve-XPhoneFeedAuth([string]$VenvPython, [string]$RegistryUrl, [string]$PackageName) {
+  $azureArtifactsResource = "499b84ac-1321-427f-aa17-267ca6975798"
+  $msftTenantId = "72f988bf-86f1-41af-91ab-2d7cd011db47"
+
+  # 1. Reuse artifacts-keyring already installed in the managed XTester venv
+  #    (same MSAL Silent / WAM broker auth path that pip just used).
+  if ($VenvPython -and (Test-Path -LiteralPath $VenvPython -PathType Leaf)) {
+    $keyringProbe = @'
+import sys, keyring
+cred = keyring.get_credential(sys.argv[1], None)
+if cred and cred.password:
+    print(cred.password)
+'@
+    $krRaw = & {
+      $ErrorActionPreference = "Continue"
+      & $VenvPython -I -c $keyringProbe $RegistryUrl 2>$null
+    }
+    if ($LASTEXITCODE -eq 0) {
+      $krToken = (($krRaw | Select-Object -Last 1) | Out-String).Trim()
+      $check = Test-XPhoneFeedToken $RegistryUrl $PackageName $krToken
+      if ($check) {
+        return [pscustomobject]@{ Token = $krToken; LatestVersion = $check.LatestVersion; Source = "artifacts-keyring" }
+      }
+    }
+  }
+
+  # 2. Fall back to Azure CLI (default tenant first, then Microsoft Corp tenant if applicable).
+  $az = Get-Command "az" -ErrorAction SilentlyContinue
+  if ($az) {
+    $azArgSets = @(
+      ,@("account", "get-access-token", "--resource", $azureArtifactsResource, "--query", "accessToken", "-o", "tsv")
+    )
+    if ($RegistryUrl -match '(?i)pkgs\.dev\.azure\.com/microsoft/|microsoft\.pkgs\.visualstudio\.com/') {
+      $azArgSets += ,@("account", "get-access-token", "--resource", $azureArtifactsResource, "--tenant", $msftTenantId, "--query", "accessToken", "-o", "tsv")
+    }
+    foreach ($azArgs in $azArgSets) {
+      $azRaw = & {
+        $ErrorActionPreference = "Continue"
+        & $az.Source @azArgs 2>$null
+      }
+      if ($LASTEXITCODE -ne 0) { continue }
+      $azToken = (($azRaw | Select-Object -Last 1) | Out-String).Trim()
+      $check = Test-XPhoneFeedToken $RegistryUrl $PackageName $azToken
+      if ($check) {
+        return [pscustomobject]@{ Token = $azToken; LatestVersion = $check.LatestVersion; Source = "az-cli" }
+      }
+    }
+  }
+
+  return $null
+}
+
+function Write-XPhoneTempNpmrc([string]$Path, [string]$RegistryUrl, [string]$Token, [string]$AuthMode = "basic") {
+  $primaryPrefix = $RegistryUrl -replace '^https?:', ''
+  $prefixes = New-Object System.Collections.Generic.List[string]
+  foreach ($candidate in @(
+    $primaryPrefix,
+    ($primaryPrefix -replace 'registry/$', ''),
+    ($primaryPrefix -replace '^//pkgs\.dev\.azure\.com/([^/]+)/', '//$1.pkgs.visualstudio.com/'),
+    ($primaryPrefix -replace '^//([^/.]+)\.pkgs\.visualstudio\.com/', '//pkgs.dev.azure.com/$1/')
+  )) {
+    if ($candidate -and -not $prefixes.Contains($candidate)) { [void]$prefixes.Add($candidate) }
+    $trimmed = $candidate -replace 'registry/$', ''
+    if ($trimmed -and -not $prefixes.Contains($trimmed)) { [void]$prefixes.Add($trimmed) }
+  }
+
+  $lines = New-Object System.Collections.Generic.List[string]
+  [void]$lines.Add("registry=$RegistryUrl")
+  [void]$lines.Add("@deepstudio:registry=$RegistryUrl")
+  $b64Token = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Token))
+  foreach ($prefix in $prefixes) {
+    if ($AuthMode -eq "bearer") {
+      [void]$lines.Add("${prefix}:_authToken=$Token")
+    } else {
+      [void]$lines.Add("${prefix}:username=VssSessionToken")
+      [void]$lines.Add("${prefix}:_password=$b64Token")
+      [void]$lines.Add("${prefix}:email=xtester@localhost")
+    }
+  }
+  [IO.File]::WriteAllText($Path, (($lines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+}
+
+function Invoke-WithCleanNpmEnv([string]$WorkingDir, [scriptblock]$Script) {
+  $npmEnvVars = @(
+    "npm_config_registry",
+    "npm_config_userconfig",
+    "npm_config_globalconfig",
+    "npm_config__authtoken",
+    "npm_config__auth",
+    "npm_config__password",
+    "npm_config_always_auth"
+  )
+  $saved = @{}
+  foreach ($name in $npmEnvVars) {
+    $saved[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
+    Remove-Item "Env:\$name" -ErrorAction SilentlyContinue
+  }
+  Push-Location -LiteralPath $WorkingDir
+  try {
+    & $Script
+  }
+  finally {
+    Pop-Location
+    foreach ($name in $npmEnvVars) {
+      if ($null -eq $saved[$name]) { Remove-Item "Env:\$name" -ErrorAction SilentlyContinue }
+      else { [Environment]::SetEnvironmentVariable($name, $saved[$name], "Process") }
+    }
+  }
+}
+
+function Install-XPhoneComponent([string]$VenvPython) {
+  if ($SkipXPhone) {
+    Info "Skipping XPhone component install (-SkipXPhone)."
+    return
+  }
+
+  $pkgName = "@deepstudio/xphone"
+  $node = Get-Command "node" -ErrorAction SilentlyContinue
+  $npm = Get-Command "npm" -ErrorAction SilentlyContinue
+  if (-not $node -or -not $npm) {
+    Warn "Node.js 20+ / npm was not found on PATH; skipping $pkgName install. Install Node.js 20+ and re-run to enable 'xtester xphone'."
+    return
+  }
+  $nodeVerRaw = (& $node.Source --version 2>&1 | Out-String).Trim()
+  if ($nodeVerRaw -notmatch '^v(\d+)\.' -or [int]$Matches[1] -lt 20) {
+    Warn "Node.js $nodeVerRaw is older than v20; skipping $pkgName install."
+    return
+  }
+
+  $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ("xtester-xphone-" + [guid]::NewGuid().ToString("N"))
+  $tempNpmrc = Join-Path $tempRoot ".npmrc"
+  $tempGlobalNpmrc = Join-Path $tempRoot "global.npmrc"
+  New-Item -ItemType Directory -Force -Path $XPhonePath | Out-Null
+  New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
+
+  try {
+    $npmInstallBase = @("install", "--prefix", $XPhonePath, "--no-progress", "--no-fund", "--no-audit")
+    if ($Source -eq "local") {
+      $localRoot = Resolve-LocalPackagePath
+      $packScript = Join-Path $localRoot "xphone\scripts\pack-npm.mjs"
+      if (-not (Test-Path -LiteralPath $packScript -PathType Leaf)) {
+        Warn "Local xphone pack script not found at $packScript; skipping XPhone component install."
+        return
+      }
+      Invoke-Step "Packing and installing $pkgName from local source" {
+        $stageDir = Join-Path $tempRoot "pkg"
+        $packOut = & $node.Source $packScript --out-dir $stageDir
+        if ($LASTEXITCODE -ne 0) { throw "pack-npm.mjs failed with exit code $LASTEXITCODE" }
+        $packInfo = ($packOut | Select-Object -Last 1) | ConvertFrom-Json
+        Invoke-WithCleanNpmEnv $XPhonePath {
+          Invoke-External $npm.Source ($npmInstallBase + @($packInfo.tarball))
+        }
+      }
+    } else {
+      $registryNormalized = $NpmFeedUrl.TrimEnd('/') + '/'
+      $npmArgs = $npmInstallBase + @("--registry", $registryNormalized)
+      $activeNpmrc = ""
+      $feedAuth = Resolve-XPhoneFeedAuth $VenvPython $registryNormalized $pkgName
+
+      if ($feedAuth) {
+        Info "Acquired DeepStudio npm feed token via $($feedAuth.Source)"
+        Write-XPhoneTempNpmrc $tempNpmrc $registryNormalized $feedAuth.Token "basic"
+        [IO.File]::WriteAllText($tempGlobalNpmrc, "", [Text.UTF8Encoding]::new($false))
+        $activeNpmrc = $tempNpmrc
+        $npmArgs += @("--userconfig", $tempNpmrc, "--globalconfig", $tempGlobalNpmrc)
+      }
+
+      $targetXPhoneVersion = $XPhoneVersion
+      if (-not $Force -and [string]::IsNullOrWhiteSpace($targetXPhoneVersion)) {
+        if ($feedAuth -and $feedAuth.LatestVersion) {
+          $targetXPhoneVersion = $feedAuth.LatestVersion
+        } else {
+          $targetXPhoneVersion = Get-LatestXPhoneVersionFromFeed $npm.Source $registryNormalized $activeNpmrc $pkgName
+        }
+      }
+      $installedXPhoneVersion = Get-InstalledXPhoneVersion $XPhonePath
+      if (-not $Force -and $targetXPhoneVersion -and $installedXPhoneVersion -eq $targetXPhoneVersion) {
+        Success "Managed $pkgName $installedXPhoneVersion is current; skipped npm install."
+      } else {
+        $pkgSpec = if ([string]::IsNullOrWhiteSpace($targetXPhoneVersion)) { $pkgName } else { "${pkgName}@${targetXPhoneVersion}" }
+        $lockFile = Join-Path $XPhonePath "package-lock.json"
+        if (Test-Path -LiteralPath $lockFile -PathType Leaf) {
+          Remove-Item -LiteralPath $lockFile -Force -ErrorAction SilentlyContinue
+        }
+        Invoke-Step "Installing $pkgSpec into $XPhonePath" {
+          Invoke-WithCleanNpmEnv $XPhonePath {
+            try {
+              Invoke-External $npm.Source ($npmArgs + @($pkgSpec))
+            } catch {
+              if (-not $feedAuth) { throw }
+              Warn "npm install with Basic auth failed; retrying once with Bearer token auth."
+              Write-XPhoneTempNpmrc $tempNpmrc $registryNormalized $feedAuth.Token "bearer"
+              Invoke-External $npm.Source ($npmArgs + @($pkgSpec))
+            }
+          }
+        }
+      }
+    }
+
+    $xtesterExe = Join-Path (Split-Path -Parent $VenvPython) "xtester.exe"
+    if (Test-Path -LiteralPath $xtesterExe -PathType Leaf) {
+      $prevXPhoneDir = $env:XTESTER_XPHONE_DIR
+      try {
+        $env:XTESTER_XPHONE_DIR = $XPhonePath
+        $ver = & {
+          $ErrorActionPreference = "Continue"
+          & $xtesterExe xphone --version 2>$null
+        }
+        $verText = ($ver | Out-String).Trim()
+        if ($LASTEXITCODE -eq 0 -and $verText -match '^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$') {
+          Success "Verified 'xtester xphone' component v$verText"
+        }
+      } finally {
+        if ($null -eq $prevXPhoneDir) { Remove-Item Env:\XTESTER_XPHONE_DIR -ErrorAction SilentlyContinue }
+        else { $env:XTESTER_XPHONE_DIR = $prevXPhoneDir }
+      }
+    }
+  }
+  catch {
+    Warn "XPhone component installation failed: $($_.Exception.Message)"
+    Warn "Core XTester MCP remains installed. Sign in with 'az login' (or configure DeepStudio npm auth via vsts-npm-auth / ~/.npmrc) and re-run to install $pkgName."
+  }
+  finally {
+    if (Test-Path -LiteralPath $tempRoot) {
+      Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
 # Entry point
 Write-Host ""
 Write-Host "  __  __    _____         _            " -ForegroundColor Magenta
@@ -1414,9 +1776,12 @@ Invoke-Step "Recording validated XTester readiness" {
   Invoke-External $venvPython $readinessArguments
 }
 
+Install-XPhoneComponent $venvPython
+
 Write-Host ""
 Success "X-Tester MCP installation complete."
 Info "Server name: $ServerName"
 Info "Managed venv: $VenvPath"
+Info "Managed XPhone: $XPhonePath"
 Info "MCP command: $xtesterMcp"
 Info "Reconnect or restart registered clients to refresh MCP and skill discovery."
