@@ -61,6 +61,8 @@ public class AgentManageController {
     private String versionName;
     @Value("${center.versionCode}")
     private String versionCode;
+    @Value("${app.grafana.enabled:false}")
+    private boolean grafanaEnabled;
 
     /**
      * Authenticated USER: all
@@ -275,6 +277,7 @@ public class AgentManageController {
         JSONObject data = new JSONObject();
         data.put("versionName", versionName);
         data.put("versionCode", versionCode);
+        data.put("grafanaEnabled", grafanaEnabled);
         data.put("agentPkg", attachmentService.getLatestAgentPackage());
         return Result.ok(data);
     }

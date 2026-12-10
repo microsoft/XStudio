@@ -66,6 +66,8 @@ app:
       endpoint: ${LOCAL_STORAGE_ENDPOINT:http://localhost:9886/}
       fileExpiryDay: ${fileExpiryDay:-1}
   location: ${user.dir}
+  grafana:
+    enabled: ${GRAFANA_ENABLED:false}
   error-reporter:
     app-center:
       center:

@@ -119,6 +119,7 @@ export default function Dashboard() {
     const classes = useStyles();
     const [open, setOpen] = useState(true);
     const [centerVersion, setCenterVersion] = useState(0);
+    const [grafanaEnabled, setGrafanaEnabled] = useState(false);
 
     const handleDrawer = () => {
         setOpen(!open);
@@ -146,6 +147,7 @@ export default function Dashboard() {
         axios.get('/api/center/info').then(res => {
             if (res.data && res.data.code === 200) {
                 setCenterVersion(res.data.content.versionName)
+                setGrafanaEnabled(res.data.content.grafanaEnabled === true)
             } else {
                 this.snackBarFail(res)
             }
@@ -184,9 +186,9 @@ export default function Dashboard() {
                             </ListItem>
                             <ListItem component={Link} to={'/manage'} button>
                                 <ListItemIcon>
-                                    <span className="material-icons-outlined">table_view</span>
+                                    <span className="material-icons-outlined">devices_other</span>
                                 </ListItemIcon>
-                                <ListItemText primary="Device Group"/>
+                                <ListItemText primary="Device Management"/>
                             </ListItem>
                             <ListItem component={Link} to={'/tasks'} button>
                                 <ListItemIcon>
@@ -218,13 +220,15 @@ export default function Dashboard() {
                                 </ListItemIcon>
                                 <ListItemText primary="Authentication"/>
                             </ListItem>
-                            <ListItem component="a" href={grafanaWeb} target="_blank"
-                                      rel="noopener noreferrer" button>
-                                <ListItemIcon>
-                                    <span className="material-icons-outlined">analytics</span>
-                                </ListItemIcon>
-                                <ListItemText primary="Dashboard"/>
-                            </ListItem>
+                            {grafanaEnabled && (
+                                <ListItem component="a" href={grafanaWeb} target="_blank"
+                                          rel="noopener noreferrer" button>
+                                    <ListItemIcon>
+                                        <span className="material-icons-outlined">analytics</span>
+                                    </ListItemIcon>
+                                    <ListItemText primary="Dashboard"/>
+                                </ListItem>
+                            )}
                             {/* <ListItem component={Link} to={'/json'} button>
                                 <ListItemIcon>
                                     <span className="material-icons-outlined">pending_actions</span>
